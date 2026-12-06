@@ -175,10 +175,10 @@ class GeminiLiveAPI {
     this.responseModalities = ["AUDIO"];
     this.systemInstructions = "";
     this.googleGrounding = false;
-    this.voiceName = "Puck"; // Default voice
+    this.voiceName = "Aoede"; // Warm conversational voice
     this.enableThinking = false; // By default thinking is off
     this.thinkingLevel = null;
-    this.temperature = 1.0; // Default temperature
+    this.temperature = 0.15; // Low variance for deterministic tool calls
     this.inputAudioTranscription = false;
     this.outputAudioTranscription = false;
     this.enableFunctionCalls = false;
@@ -187,12 +187,12 @@ class GeminiLiveAPI {
     this.previousImage = null;
     this.totalBytesSent = 0;
 
-    // Automatic activity detection settings with defaults
+    // Automatic activity detection settings tuned for low-latency phone turn-taking
     this.automaticActivityDetection = {
       disabled: false,
-      silence_duration_ms: 2000,
-      prefix_padding_ms: 500,
-      end_of_speech_sensitivity: "END_SENSITIVITY_UNSPECIFIED",
+      silence_duration_ms: 700,
+      prefix_padding_ms: 350,
+      end_of_speech_sensitivity: "END_SENSITIVITY_HIGH",
       start_of_speech_sensitivity: "START_SENSITIVITY_LOW",
     };
 

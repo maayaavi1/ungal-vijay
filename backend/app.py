@@ -1,11 +1,12 @@
 import os
-import json
+import re
 import asyncio
 import logging
 import datetime
+from collections import Counter
 from typing import Dict, Any, List, Optional
-from contextlib import asynccontextmanager
 
+from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, FileResponse
@@ -24,9 +25,9 @@ load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s"
+    format="%(asctime)s [%(levelname)s] %(message)s",
 )
-logger = logging.getLogger("ungal_vijay_v2")
+logger = logging.getLogger("ungal_vijay_v4")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
@@ -34,8 +35,10 @@ if SUPABASE_URL.endswith("/rest/v1"):
     SUPABASE_URL = SUPABASE_URL[:-8].rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 
-GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-2.0-flash-exp").strip()
-GEMINI_LIVE_VOICE = os.getenv("GEMINI_LIVE_VOICE", "Kore").strip()
+GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live").strip()
+GEMINI_LIVE_VOICE = os.getenv("GEMINI_LIVE_VOICE", "Aoede").strip()
+GEMINI_LIVE_TEMPERATURE = float(os.getenv("GEMINI_LIVE_TEMPERATURE", "0.15"))
+EMBEDDING_MODEL = "gemini-embedding-001"
 PORT = int(os.getenv("PORT", "8000"))
 HOST = os.getenv("HOST", "0.0.0.0")
 
@@ -57,151 +60,166 @@ for p in prompt_candidates:
             logger.warning(f"Could not load system prompt from {p}: {e}")
 
 if not SYSTEM_PROMPT:
-    SYSTEM_PROMPT = "You are the Tamil Nadu Government Welfare Schemes Voice AI helpline counselor. Speak in simple, respectful spoken Tamil with everyday public administrative nouns."
+    SYSTEM_PROMPT = (
+        "You are the Tamil Nadu Government Welfare Schemes Voice AI helpline counselor. "
+        "Speak in simple, respectful spoken Tamil with everyday public administrative nouns."
+    )
 
 OPENING_GREETING = (
     "Vanakkam! ithu Tamil Nadu Arasu Thittangal helpline. Ungalukku enna thagaval venum sollunga?"
 )
 
-# Initialize Google GenAI client safely
+# Initialize Google GenAI clients safely
 ai_client: Optional[genai.Client] = None
+embed_client: Optional[genai.Client] = None
 if GEMINI_API_KEY:
     try:
         ai_client = genai.Client(api_key=GEMINI_API_KEY, http_options=types.HttpOptions(api_version="v1alpha"))
-        logger.info("Google GenAI client initialized with API key (v1alpha).")
+        embed_client = genai.Client(api_key=GEMINI_API_KEY)
+        logger.info("Google GenAI clients initialized (v1alpha Live + Embeddings).")
     except Exception as e:
         logger.error(f"Failed to initialize Google GenAI client: {e}")
 else:
-    logger.warning("GEMINI_API_KEY is not set in environment. It will be required when generating tokens.")
+    logger.warning("GEMINI_API_KEY is not set in environment. It will be required for tokens and embeddings.")
 
 # ---------------------------------------------------------------------------
-# 2. Welfare Scheme Fallback Data (Guarantees zero-failure cold boot)
+# 2. Welfare Scheme Fallback Data (Synced with Live Supabase Schema)
 # ---------------------------------------------------------------------------
 FALLBACK_SCHEMES: List[Dict[str, Any]] = [
     {
         "id": "kmut-001",
-        "name_en": "Kalaignar Magalir Urimai Thogai Thittam (KMUT)",
-        "name_ta": "கலைஞர் மகளிர் உரிமைத் திட்டம்",
-        "brief_benefit_en": "₹1,000 monthly financial assistance directly to women heads of family",
-        "benefits_en": "₹1,000 per month deposited directly into beneficiary bank account via DBT.",
-        "gender": ["female"],
+        "name_en": "Kalaignar Magalir Urimai Thogai (KMUT)",
+        "name_ta": "கலைஞர் மகளிர் உரிமைத் தொகை திட்டம்",
+        "category": "monthly_financial_aid",
+        "location_type": ["any"],
+        "brief_benefit_en": "Direct Benefit Transfer of Rs. 1,000 per month credited on the 15th to eligible women heads of families.",
+        "prerequisite_summary_en": "Woman head of family (age 21+), annual family income below Rs. 2.5 lakh, one woman per Smart Ration Card.",
+        "benefits_en": "Rs. 1,000 per month deposited directly into beneficiary bank account via DBT.",
+        "gender": ["female", "transgender"],
         "min_age": 21,
-        "max_age": 100,
-        "marital_status": ["married", "widow", "deserted", "single"],
+        "max_age": None,
+        "marital_status": ["any"],
         "max_income": 250000,
-        "community": ["all"],
-        "application_procedure_en": "Apply through special camps held at local ration shops / e-Sevai centers with Ration card, Aadhaar card, and Bank passbook.",
-        "required_documents_ta": "குடும்ப அட்டை (Ration Card), ஆதார் அட்டை, வங்கி கணக்கு புத்தகம், மின் கட்டண ரசீது",
-        "required_documents_en": "Ration Card (Smart Card), Aadhaar Card, Bank Passbook linked to Aadhaar, Electricity Consumer Bill",
+        "community": ["any"],
+        "application_procedure_en": "Apply through special camps held at local ration shops / e-Sevai centers or kmut.tn.gov.in.",
+        "required_documents_ta": ["குடும்ப ஸ்மார்ட் கார்டு", "ஆதார் அட்டை", "வங்கி கணக்கு புத்தகம்", "மின் கட்டண அட்டை"],
+        "required_documents_en": ["Smart Family Ration Card", "Aadhaar Card", "Bank Passbook", "EB Consumer Card"],
         "portal_url": "kmut.tn.gov.in",
         "helpline": "044-25619200",
         "officer_contact_ta": "மண்டல வருவாய் அலுவலர் / வட்டாட்சியர் (Tahsildar)",
-        "special_conditions": ["women_head_of_family"]
+        "special_conditions": ["female_head_of_family"],
     },
     {
         "id": "pudhumai-penn-002",
-        "name_en": "Moovalur Ramamirtham Ammaiyar Higher Education Assurance Scheme (Pudhumai Penn)",
-        "name_ta": "புதுமைப் பெண் திட்டம்",
-        "brief_benefit_en": "₹1,000 monthly allowance for girl students pursuing higher education who studied in government schools",
-        "benefits_en": "₹1,000 per month paid until completion of degree/diploma.",
+        "name_en": "Pudhumai Penn Scheme — Moovalur Ramamirtham Ammaiyar Higher Education Assurance Scheme",
+        "name_ta": "புதுமைப் பெண் திட்டம் - மூவலூர் ராமாமிர்தம் அம்மையார் உயர்கல்வி உறுதித் திட்டம்",
+        "category": "education_scholarship",
+        "location_type": ["any"],
+        "brief_benefit_en": "Monthly financial stipend of Rs. 1,000 for girl students pursuing their first higher education degree or diploma.",
+        "prerequisite_summary_en": "Girl student (age 17+) in her first college degree/diploma who studied Classes 6 to 12 in a TN Government or Government-aided school.",
+        "benefits_en": "Rs. 1,000 per month paid until completion of degree/diploma.",
         "gender": ["female"],
         "min_age": 17,
-        "max_age": 25,
-        "marital_status": ["single", "married"],
+        "max_age": None,
+        "marital_status": ["single", "any"],
         "max_income": None,
-        "community": ["all"],
-        "application_procedure_en": "Apply online through your college nodal officer at penkalvi.tn.gov.in with Bonafide certificate and 6th-12th Govt school transfer certificate.",
-        "required_documents_ta": "6 முதல் 12 ஆம் வகுப்பு வரை அரசுப் பள்ளியில் படித்ததற்கான சான்றிதழ், கல்லூரி சேர்க்கை அட்டை, ஆதார், வங்கி கணக்கு",
-        "required_documents_en": "Govt school study proof (Class 6-12), College ID / Bonafide, Aadhaar Card, Bank Passbook",
+        "community": ["any"],
+        "application_procedure_en": "Apply online through penkalvi.tn.gov.in via college nodal officer.",
+        "required_documents_ta": ["6-12 அரசு பள்ளி கல்வி சான்றிதழ்", "கல்லூரி சேர்க்கை அட்டை", "ஆதார் அட்டை", "வங்கி கணக்கு புத்தகம்"],
+        "required_documents_en": ["Class 6-12 Govt school proof", "College admission proof", "Aadhaar Card", "Bank Passbook"],
         "portal_url": "penkalvi.tn.gov.in",
-        "helpline": "181 / 044-25619200",
+        "helpline": "181",
         "officer_contact_ta": "கல்லூரி திட்ட ஒருங்கிணைப்பாளர் / மாவட்ட சமூக நல அலுவலர்",
-        "special_conditions": ["govt_school_studied", "higher_education"]
-    },
-    {
-        "id": "tamil-pudhalvan-003",
-        "name_en": "Tamil Pudhalvan Higher Education Scheme",
-        "name_ta": "தமிழ்ப் புதல்வன் திட்டம்",
-        "brief_benefit_en": "₹1,000 monthly allowance for boy students pursuing higher education who studied in government schools",
-        "benefits_en": "₹1,000 per month disbursed to boys studying in college.",
-        "gender": ["male"],
-        "min_age": 17,
-        "max_age": 25,
-        "marital_status": ["single"],
-        "max_income": None,
-        "community": ["all"],
-        "application_procedure_en": "Apply online via college nodal officer at tamilpudhalvan.tn.gov.in portal.",
-        "required_documents_ta": "6-12 அரசு பள்ளி கல்வி சான்று, கல்லூரி அடையாள அட்டை, ஆதார், வங்கி கணக்கு புத்தகம்",
-        "required_documents_en": "Govt school certificate (Class 6-12), College Bonafide/ID, Aadhaar Card, Bank Account",
-        "portal_url": "tamilpudhalvan.tn.gov.in",
-        "helpline": "181",
-        "officer_contact_ta": "கல்லூரி முதல்வர் / மாவட்ட சமூக நல அலுவலர்",
-        "special_conditions": ["govt_school_studied", "higher_education"]
-    },
-    {
-        "id": "marriage-mra-004",
-        "name_en": "Moovalur Ramamirtham Ammaiyar Memorial Marriage Assistance Scheme",
-        "name_ta": "மூவலூர் ராமாமிர்தம் அம்மையார் நினைவு திருமண உதவி திட்டம்",
-        "brief_benefit_en": "₹25,000 to ₹50,000 financial assistance plus 8 grams (1 sovereign) 22k gold coin for bride's marriage",
-        "benefits_en": "Scheme 1: ₹25,000 cheque + 8g gold coin for 10th pass. Scheme 2: ₹50,000 cheque + 8g gold coin for degree/diploma holders.",
-        "gender": ["female"],
-        "min_age": 18,
-        "max_age": 35,
-        "marital_status": ["single"],
-        "max_income": 72000,
-        "community": ["all"],
-        "application_procedure_en": "Apply through e-Sevai center at least 40 days before marriage date.",
-        "required_documents_ta": "மணமகள் கல்வி சான்றிதழ், வருமான சான்று (₹72,000க்குள்), திருமண அழைப்பிதழ், மணமகன் & மணமகள் வயது சான்று",
-        "required_documents_en": "Bride education mark sheet, Income certificate, Marriage invitation, Age proof of bride (18+) and groom (21+)",
-        "portal_url": "tnesevai.tn.gov.in",
-        "helpline": "181",
-        "officer_contact_ta": "வட்டார வளர்ச்சி அலுவலர் (BDO) / மாவட்ட சமூக நல அலுவலர்",
-        "special_conditions": ["marriage_assistance"]
+        "special_conditions": ["studied_in_govt_or_aided_school_class_6_to_12"],
     },
     {
         "id": "sewing-machine-005",
-        "name_en": "Sathiyavani Muthu Ammaiyar Free Supply of Sewing Machine Scheme",
+        "name_en": "Sathiyavanimuthu Ammaiyar Ninaivu Free Supply of Sewing Machine Scheme",
         "name_ta": "சத்தியவாணி முத்து அம்மையார் நினைவு இலவச தையல் இயந்திரம் வழங்கும் திட்டம்",
-        "brief_benefit_en": "Free motorized/manual sewing machine for destitute widows, deserted wives, and poor women",
+        "category": "self_employment_business",
+        "location_type": ["any"],
+        "brief_benefit_en": "Free complete sewing machine with accessories for self-employment of underprivileged women.",
+        "prerequisite_summary_en": "Age 20-40, annual income up to Rs. 72,000, AND must hold a tailoring training certificate (minimum 6 months).",
         "benefits_en": "Free sewing machine provided for self-employment livelihood.",
-        "gender": ["female"],
+        "gender": ["female", "transgender"],
         "min_age": 20,
         "max_age": 40,
-        "marital_status": ["widow", "deserted", "destitute", "married"],
+        "marital_status": ["widow", "deserted", "destitute", "single", "married", "any"],
         "max_income": 72000,
-        "community": ["all"],
-        "application_procedure_en": "Submit application to District Social Welfare Office or nearest e-Sevai center with tailoring training certificate.",
-        "required_documents_ta": "தையல் பயிற்சி சான்றிதழ் (குறைந்தது 6 மாதங்கள்), வருமான சான்றிதழ், ஆதரவற்ற விதவை / கணவனால் கைவிடப்பட்டோர் சான்றிதழ்",
-        "required_documents_en": "Tailoring training certificate (minimum 6 months), Income certificate (below ₹72,000), Widow / Deserted certificate if applicable",
+        "community": ["any"],
+        "application_procedure_en": "Apply through e-Sevai / Common Service Centres.",
+        "required_documents_ta": ["தையல் பயிற்சி சான்றிதழ் (குறைந்தது 6 மாதங்கள்)", "வருமான சான்றிதழ்", "ஆதரவற்ற விதவை / கணவனால் கைவிடப்பட்டோர் சான்றிதழ்"],
+        "required_documents_en": ["Tailoring training certificate (6 months)", "Income certificate", "Widow / Deserted certificate"],
         "portal_url": "tnesevai.tn.gov.in",
-        "helpline": "181",
-        "officer_contact_ta": "மாவட்ட சமூக நல அலுவலர் (DSWO) / தாலுகா சமூக நல விரிவாக்க அலுவலர்",
-        "special_conditions": ["tailoring_trained"]
+        "helpline": "044-24351885",
+        "officer_contact_ta": "மாவட்ட சமூக நல அலுவலர் (DSWO)",
+        "special_conditions": ["tailoring_trained"],
     },
     {
         "id": "goat-sheep-006",
-        "name_en": "Free Distribution of Goats / Sheep Scheme",
-        "name_ta": "இலவச வெள்ளாடுகள் / செம்மறியாடுகள் வழங்கும் திட்டம்",
-        "brief_benefit_en": "4 free goats/sheep per poorest rural landless family with 100% subsidy and free fodder seeds",
-        "benefits_en": "4 goats or sheep (1 male + 3 female) given free of cost for sustainable rural livelihood.",
-        "gender": ["female", "male"],
+        "name_en": "Vetri Magalir Goat Rearing Scheme",
+        "name_ta": "வெற்றி மகளிர் ஆடு வளர்ப்புத் திட்டம்",
+        "category": "livelihood_livestock",
+        "location_type": ["rural"],
+        "brief_benefit_en": "Free distribution of 5 goats or sheep with 100% capital subsidy for rural marginalized women.",
+        "prerequisite_summary_en": "Permanent rural village panchayat resident (age 18+) belonging to destitute widow, deserted wife, differently-abled, or transgender category.",
+        "benefits_en": "5 goats or sheep given free of cost with 100% capital subsidy.",
+        "gender": ["female", "transgender"],
         "min_age": 18,
-        "max_age": 60,
-        "marital_status": ["all"],
-        "max_income": 72000,
-        "community": ["all", "sc", "st", "bc", "mbc"],
-        "application_procedure_en": "Beneficiaries selected by Grama Sabha convened by Village Panchayat.",
-        "required_documents_ta": "குடும்ப அட்டை, ஆதார் அட்டை, நிலமற்ற விவசாய கூலி சான்றிதழ், கிராம சபை ஒப்புதல்",
-        "required_documents_en": "Ration Card, Aadhaar Card, Landless agricultural labourer proof from VAO",
-        "portal_url": "ahvs.tn.gov.in",
+        "max_age": None,
+        "marital_status": ["widow", "deserted", "destitute", "any"],
+        "max_income": None,
+        "community": ["any"],
+        "application_procedure_en": "Apply via village panchayat / Animal Husbandry Veterinary Assistant Surgeon.",
+        "required_documents_ta": ["ஊரக வசிப்பிடச் சான்று (VAO)", "ஆதரவற்ற விதவை / கணவனால் கைவிடப்பட்டோர் / மாற்றுத்திறனாளி / திருநங்கை சான்று", "ஆதார் அட்டை", "குடும்ப ஸ்மார்ட் கார்டு"],
+        "required_documents_en": ["Rural Nativity Certificate (VAO)", "Vulnerability proof", "Aadhaar Card", "Smart Ration Card"],
+        "portal_url": "",
         "helpline": "1962",
-        "officer_contact_ta": "மண்டல கால்நடை உதவி இயக்குனர் / கால்நடை மருந்தக உதவி மருத்துவர்",
-        "special_conditions": ["landless_agricultural_labourer", "rural"]
-    }
+        "officer_contact_ta": "கால்நடை பராமரிப்பு மண்டல இணை இயக்குநர் / கால்நடை உதவி மருத்துவர்",
+        "special_conditions": ["rural_only", "destitute_widow", "deserted_wife", "differently_abled", "transgender"],
+    },
+    {
+        "id": "thai-maaman-007",
+        "name_en": "Thai Maaman Thanga Mothiram Thittam",
+        "name_ta": "தாய்மாமன் தங்க மோதிரம் திட்டம்",
+        "category": "maternal_child",
+        "location_type": ["any"],
+        "brief_benefit_en": "Free 1-gram 22-carat gold ring for every newborn baby delivered in a Government hospital.",
+        "prerequisite_summary_en": "Newborn baby must be delivered in a Tamil Nadu Government hospital (no income or caste restrictions; zero paperwork via PICME/RCH ID).",
+        "benefits_en": "One 1-gram 22-carat gold ring presented to newborn delivered in a TN Government hospital.",
+        "gender": ["female", "any"],
+        "min_age": None,
+        "max_age": None,
+        "marital_status": ["any"],
+        "max_income": None,
+        "community": ["any"],
+        "application_procedure_en": "Zero paperwork / No formal application required. Automated verification via PICME / RCH ID at hospital discharge.",
+        "required_documents_ta": ["பிக்மி (PICME) பதிவு எண்", "RCH அடையாள அட்டை", "அரசு மருத்துவமனை பிரசவ டிஸ்சார்ஜ் சீட்டு", "தாயின் ஆதார் அட்டை"],
+        "required_documents_en": ["PICME Registration Number", "RCH ID card", "Govt Hospital Discharge Summary", "Mother Aadhaar Card"],
+        "portal_url": "",
+        "helpline": None,
+        "officer_contact_ta": "மருத்துவ அலுவலர் / மருத்துவமனை கண்காணிப்பாளர்",
+        "special_conditions": ["delivery_in_govt_hospital", "newborn", "picme_registered"],
+    },
 ]
 
+STOP_WORDS = {
+    "scheme", "schemes", "thittam", "thittangal", "for", "the", "a", "an",
+    "in", "of", "and", "to", "arasu", "government", "tamil", "nadu", "service",
+    "pathi", "solla", "sollunga", "irukka", "kedaikkuma", "details", "enna",
+    "sevai", "help", "helpline", "about", "edhaavadhu", "please", "any", "with",
+}
+
+SELECT_COLUMNS_NO_EMBEDDING = (
+    "id, name_en, name_ta, department_en, department_ta, objective_en, benefits_en, "
+    "application_procedure_en, required_documents_en, required_documents_ta, "
+    "officer_contact_en, officer_contact_ta, portal_url, helpline, "
+    "min_age, max_age, max_income, gender, marital_status, community, education_level, "
+    "special_conditions, brief_benefit_en, category, location_type, prerequisite_summary_en"
+)
+
 # ---------------------------------------------------------------------------
-# 3. Database Repository (Supabase with In-Memory Cache)
+# 3. Database Repository (Supabase Hybrid Search + Local Cache)
 # ---------------------------------------------------------------------------
 class SchemeRepository:
     def __init__(self, url: str, key: str):
@@ -216,14 +234,15 @@ class SchemeRepository:
             logger.warning("Supabase credentials missing. Using embedded fallback schemes.")
 
         self.cached_schemes: List[Dict[str, Any]] = list(FALLBACK_SCHEMES)
+        self._query_embedding_cache: Dict[str, str] = {}
 
     async def warm_up_cache(self):
-        """Preloads all 25 schemes from Supabase into memory."""
+        """Preloads scheme metadata from Supabase into memory (excluding vector blobs)."""
         if not self.client:
             return
         try:
             response = await asyncio.to_thread(
-                lambda: self.client.table("schemes").select("*").execute()
+                lambda: self.client.table("schemes").select(SELECT_COLUMNS_NO_EMBEDDING).execute()
             )
             if response.data and len(response.data) > 0:
                 self.cached_schemes = response.data
@@ -233,7 +252,41 @@ class SchemeRepository:
         except Exception as e:
             logger.error(f"Error fetching schemes from Supabase during warmup: {e}. Keeping fallback schemes.")
 
-    def search_schemes(
+    def _clean_query(self, query: Optional[str]) -> Optional[str]:
+        if not query or not isinstance(query, str):
+            return None
+        raw_tokens = re.sub(r"[^\w\s\u0B80-\u0BFF]", " ", query.strip()).split()
+        kept = [t for t in raw_tokens if t.lower() not in STOP_WORDS and len(t) > 1]
+        cleaned = " ".join(kept).strip()
+        return cleaned or None
+
+    async def _embed_query(self, clean_query: str) -> Optional[str]:
+        if clean_query in self._query_embedding_cache:
+            return self._query_embedding_cache[clean_query]
+        if not embed_client:
+            return None
+        try:
+            resp = await asyncio.to_thread(
+                lambda: embed_client.models.embed_content(
+                    model=EMBEDDING_MODEL,
+                    contents=clean_query,
+                    config=types.EmbedContentConfig(
+                        task_type="RETRIEVAL_QUERY",
+                        output_dimensionality=768,
+                    ),
+                )
+            )
+            vec_vals = resp.embeddings[0].values
+            vec_str = "[" + ",".join(f"{v:.7f}" for v in vec_vals) + "]"
+            if len(self._query_embedding_cache) > 256:
+                self._query_embedding_cache.clear()
+            self._query_embedding_cache[clean_query] = vec_str
+            return vec_str
+        except Exception as e:
+            logger.warning(f"Embedding generation failed (continuing with lexical/metadata search): {e}")
+            return None
+
+    async def search_schemes_hybrid(
         self,
         query: Optional[str] = None,
         age: Optional[int] = None,
@@ -241,120 +294,152 @@ class SchemeRepository:
         marital_status: Optional[str] = None,
         income: Optional[int] = None,
         community: Optional[str] = None,
-        special_condition: Optional[str] = None
+        location_type: Optional[str] = None,
+        category: Optional[str] = None,
+    ) -> tuple[List[Dict[str, Any]], bool]:
+        """
+        Runs hybrid retrieval (SQL hard filters + pgvector + FTS + pg_trgm via Supabase RPC).
+        Returns (matched_schemes, has_query).
+        """
+        clean_q = self._clean_query(query)
+        has_query = clean_q is not None
+
+        if self.client:
+            try:
+                embed_parts = [clean_q] if clean_q else []
+                if clean_q:
+                    if marital_status:
+                        embed_parts.append(marital_status.strip())
+                    if location_type:
+                        embed_parts.append(location_type.strip())
+                    if category:
+                        embed_parts.append(category.replace("_", " "))
+                embed_text = " ".join(embed_parts).strip()
+                q_emb = await self._embed_query(embed_text) if embed_text else None
+                rpc_params = {
+                    "p_query": clean_q,
+                    "p_query_embedding": q_emb,
+                    "p_age": int(age) if age is not None else None,
+                    "p_gender": gender.lower().strip() if gender else None,
+                    "p_marital_status": marital_status.lower().strip() if marital_status else None,
+                    "p_income": int(income) if income is not None else None,
+                    "p_community": community.lower().strip() if community else None,
+                    "p_location_type": location_type.lower().strip() if location_type else None,
+                    "p_category": category.lower().strip() if category else None,
+                    "p_limit": 50,
+                }
+                res = await asyncio.to_thread(
+                    lambda: self.client.rpc("hybrid_search_schemes", rpc_params).execute()
+                )
+                rows = res.data or []
+
+                if has_query and rows:
+                    # Continuous confidence scoring preserves clear semantic wins & blocks out-of-scope noise
+                    loc_norm = location_type.lower().strip() if location_type else None
+                    mar_norm = marital_status.lower().strip() if marital_status else None
+                    scored_rows = []
+                    for r in rows:
+                        sem = float(r.get("semantic_similarity") or 0.0)
+                        trgm = float(r.get("trgm_similarity") or 0.0)
+                        fts = float(r.get("fts_rank") or 0.0)
+                        if sem >= 0.605 or trgm >= 0.42 or fts >= 0.8:
+                            spec_boost = 0.0
+                            r_locs = [str(x).lower() for x in (r.get("location_type") or [])]
+                            r_mars = [str(x).lower() for x in (r.get("marital_status") or [])]
+                            if loc_norm and loc_norm in r_locs and "any" not in r_locs:
+                                spec_boost += 0.03
+                            if mar_norm and mar_norm in r_mars and "any" not in r_mars:
+                                spec_boost += 0.03
+                            hybrid_score = (
+                                0.65 * sem
+                                + 0.20 * min(1.0, trgm)
+                                + 0.15 * min(1.0, fts / 2.0)
+                                + spec_boost
+                            )
+                            r["_hybrid_score"] = hybrid_score
+                            scored_rows.append(r)
+
+                    scored_rows.sort(key=lambda x: x["_hybrid_score"], reverse=True)
+                    rows = scored_rows
+
+                return rows, has_query
+            except Exception as e:
+                logger.error(f"Supabase hybrid_search_schemes RPC failed; falling back to local cache: {e}")
+
+        # Local Fallback Filtering
+        return self._local_fallback_search(
+            clean_q=clean_q,
+            age=age,
+            gender=gender,
+            marital_status=marital_status,
+            income=income,
+            community=community,
+            location_type=location_type,
+            category=category,
+        ), has_query
+
+    def _local_fallback_search(
+        self,
+        clean_q: Optional[str] = None,
+        age: Optional[int] = None,
+        gender: Optional[str] = None,
+        marital_status: Optional[str] = None,
+        income: Optional[int] = None,
+        community: Optional[str] = None,
+        location_type: Optional[str] = None,
+        category: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        results = self.cached_schemes
+        results = list(self.cached_schemes)
 
-        # 1. Keyword search with stop-word filtering
-        if query and isinstance(query, str) and query.strip():
-            raw_terms = query.lower().strip().split()
-            STOP_WORDS = {
-                "scheme", "schemes", "thittam", "thittangal", "for", "the", "a", "an",
-                "in", "of", "and", "to", "arasu", "government", "tamil", "nadu", "service",
-                "pathi", "solla", "sollunga", "irukka", "kedaikkuma", "details", "enna",
-                "sevai", "sevai-kku", "help", "helpline", "scheme-kku", "scheme-gal", "about"
-            }
-            meaningful_terms = [t for t in raw_terms if t not in STOP_WORDS and len(t) > 2]
-
-            if meaningful_terms:
-                scored = []
-                for s in results:
-                    score = 0
-                    name_text = f"{s.get('name_en') or ''} {s.get('name_ta') or ''}".lower()
-                    benefit_text = f"{s.get('brief_benefit_en') or ''} {' '.join(s.get('special_conditions') or [])}".lower()
-                    body_text = f"{s.get('objective_en') or ''} {s.get('benefits_en') or ''}".lower()
-
-                    for t in meaningful_terms:
-                        if t in name_text:
-                            score += 5
-                        elif t in benefit_text:
-                            score += 3
-                        elif t in body_text:
-                            score += 1
-
-                    if score > 0:
-                        scored.append((score, s))
-
-                scored.sort(key=lambda x: x[0], reverse=True)
-                results = [s for score, s in scored]
-
-        # Exact category token matching helper (prevents 'male' in 'female' or 'bc' in 'mbc')
         def match_tokens(field_val, target_val):
             if not field_val or not target_val:
                 return True
-            if isinstance(field_val, list):
-                categories = set(str(x).strip().lower() for x in field_val if str(x).strip())
-            else:
-                categories = set(x.strip().lower() for x in str(field_val).replace('/', ',').split(',') if x.strip())
-            if 'any' in categories or 'all' in categories:
+            cats = {str(x).strip().lower() for x in (field_val if isinstance(field_val, list) else [field_val]) if str(x).strip()}
+            if "any" in cats or "all" in cats:
                 return True
-            if isinstance(target_val, list):
-                targets = set(str(x).strip().lower() for x in target_val if str(x).strip())
-            else:
-                targets = set(x.strip().lower() for x in str(target_val).replace('/', ',').split(',') if x.strip())
-            return bool(targets & categories)
+            return target_val.strip().lower() in cats
 
-        # 2. Gender filtering
         if gender:
             results = [s for s in results if match_tokens(s.get("gender"), gender)]
-
-        # 3. Age filtering
-        if age is not None:
-            try:
-                age_val = int(age)
-            except (ValueError, TypeError):
-                age_val = None
-
-            if age_val is not None:
-                def check_age(s):
-                    min_a = s.get("min_age")
-                    max_a = s.get("max_age")
-                    try:
-                        if min_a is not None and age_val < int(min_a):
-                            return False
-                    except (ValueError, TypeError):
-                        pass
-                    try:
-                        if max_a is not None and age_val > int(max_a):
-                            return False
-                    except (ValueError, TypeError):
-                        pass
-                    return True
-                results = [s for s in results if check_age(s)]
-
-        # 4. Income filtering
-        if income is not None:
-            try:
-                income_val = int(income)
-            except (ValueError, TypeError):
-                income_val = None
-
-            if income_val is not None:
-                def check_income(s):
-                    max_inc = s.get("max_income")
-                    try:
-                        if max_inc is not None and income_val > int(max_inc):
-                            return False
-                    except (ValueError, TypeError):
-                        pass
-                    return True
-                results = [s for s in results if check_income(s)]
-
-        # 5. Marital Status filtering
         if marital_status:
             results = [s for s in results if match_tokens(s.get("marital_status"), marital_status)]
-
-        # 6. Community filtering
         if community:
             results = [s for s in results if match_tokens(s.get("community"), community)]
-
-        # 7. Special condition filtering
-        if special_condition:
-            cond_val = str(special_condition).lower()
+        if location_type:
+            results = [s for s in results if match_tokens(s.get("location_type"), location_type)]
+        if category:
+            results = [s for s in results if (s.get("category") or "").lower() == category.lower().strip()]
+        if age is not None:
+            age_val = int(age)
             results = [
                 s for s in results
-                if s.get("special_conditions") and cond_val in [c.lower() for c in s["special_conditions"]]
+                if (s.get("min_age") is None or age_val >= int(s["min_age"]))
+                and (s.get("max_age") is None or age_val <= int(s["max_age"]))
             ]
+        if income is not None:
+            inc_val = int(income)
+            results = [
+                s for s in results
+                if s.get("max_income") is None or inc_val <= int(s["max_income"])
+            ]
+
+        if clean_q:
+            terms = [t.lower() for t in clean_q.split() if len(t) > 2]
+            scored = []
+            for s in results:
+                blob = " ".join([
+                    str(s.get("name_en") or ""),
+                    str(s.get("name_ta") or ""),
+                    str(s.get("brief_benefit_en") or ""),
+                    str(s.get("objective_en") or ""),
+                ]).lower()
+                hits = sum(1 for t in terms if re.search(rf"\b{re.escape(t)}", blob))
+                if hits > 0:
+                    s_copy = dict(s)
+                    s_copy["_hybrid_score"] = float(hits)
+                    scored.append(s_copy)
+            scored.sort(key=lambda x: x["_hybrid_score"], reverse=True)
+            results = scored
 
         return results
 
@@ -362,15 +447,13 @@ class SchemeRepository:
         if not identifier:
             return None
         ident_lower = identifier.lower().strip()
-        # Pass 1: Exact matches
         for s in self.cached_schemes:
-            if s.get("id") == identifier:
+            if str(s.get("id")) == identifier:
                 return s
             if (s.get("name_en") or "").lower().strip() == ident_lower:
                 return s
             if (s.get("name_ta") or "").lower().strip() == ident_lower:
                 return s
-        # Pass 2: Substring matches
         for s in self.cached_schemes:
             if ident_lower in (s.get("name_en") or "").lower():
                 return s
@@ -378,164 +461,272 @@ class SchemeRepository:
                 return s
         return None
 
+
 db_repo = SchemeRepository(SUPABASE_URL, SUPABASE_KEY)
 
 # ---------------------------------------------------------------------------
-# 4. Tool Declarations (Clean JSON Schema for Gemini Live API)
+# 4. Tool Declarations (Strict Enum Schema + NON_BLOCKING Live API Config)
 # ---------------------------------------------------------------------------
 SEARCH_SCHEMES_DECLARATION = {
     "name": "search_schemes",
     "description": (
-        "Searches Tamil Nadu welfare schemes using caller keywords or the Big 4 triage fields "
-        "(age, gender, marital status, income, community). Call this when the caller mentions a specific need, "
-        "a scheme name, or answers triage questions."
+        "Searches Tamil Nadu welfare schemes using either explicit topic keywords (when caller asks about "
+        "a specific scheme/benefit) or caller demographic metadata (gender, age, marital_status, location_type, "
+        "income, community, category) for progressive narrowing."
     ),
+    "behavior": "NON_BLOCKING",
     "parameters": {
         "type": "object",
         "properties": {
             "query": {
                 "type": "string",
-                "description": "Scheme name keyword or benefit keyword, e.g. 'marriage', 'pudhumai penn', 'goat', 'sewing machine', 'loan'."
+                "description": (
+                    "ONLY use when caller mentions a specific scheme or benefit topic (translate Tamil speech into "
+                    "clear English benefit keywords, e.g. 'newborn baby gold ring government hospital thanga modhiram', "
+                    "'goat rearing', 'sewing machine', 'college scholarship'). Omit for broad profile discovery."
+                ),
             },
             "age": {
                 "type": "integer",
-                "description": "Age of the beneficiary."
+                "description": "Age of the beneficiary in years.",
             },
             "gender": {
                 "type": "string",
-                "description": "Gender of the beneficiary: 'female', 'male', 'transgender'."
+                "enum": ["female", "male", "transgender"],
+                "description": "Gender of the beneficiary.",
             },
             "marital_status": {
                 "type": "string",
-                "description": "Marital/family status of beneficiary: 'single', 'married', 'widow', 'deserted', 'destitute'."
+                "enum": ["single", "married", "widow", "deserted", "destitute"],
+                "description": "Marital or family situation of the beneficiary.",
             },
             "income": {
                 "type": "integer",
-                "description": "Annual family income in Rupees, e.g. 72000 or 250000."
+                "description": "Annual family income in Indian Rupees (e.g., 72000, 250000).",
             },
             "community": {
                 "type": "string",
-                "description": "Caste category if relevant: 'sc', 'st', 'scc', 'bc', 'mbc', 'fc'."
+                "enum": ["sc", "st", "scc", "bc", "mbc", "fc"],
+                "description": "Community/caste category if mentioned.",
             },
-            "special_condition": {
+            "location_type": {
                 "type": "string",
-                "description": "Special attribute such as 'orphan', 'inter_caste', 'tailoring_trained', 'landless_agricultural_labourer'."
-            }
-        }
-    }
+                "enum": ["rural", "urban"],
+                "description": "Set to 'rural' for village/gramam/panchayat residents, or 'urban' for town/city.",
+            },
+            "category": {
+                "type": "string",
+                "enum": [
+                    "livelihood_livestock",
+                    "self_employment_business",
+                    "monthly_financial_aid",
+                    "education_scholarship",
+                    "marriage_assistance",
+                    "maternal_child",
+                    "housing_safety",
+                    "transport",
+                ],
+                "description": "High-level welfare category if the caller's goal is known.",
+            },
+            "wants_application_steps": {
+                "type": "boolean",
+                "description": "Set true if the caller explicitly asked how to apply or what documents are needed.",
+            },
+        },
+    },
 }
 
 GET_SCHEME_DETAILS_DECLARATION = {
     "name": "get_scheme_details",
     "description": (
-        "Retrieves full application procedure, required documents, and contact details "
-        "for a specific scheme ID or name once the caller chooses to explore it."
+        "Retrieves full application procedure, required documents, portal URL, and officer contact "
+        "for ONE chosen scheme by ID or name."
     ),
+    "behavior": "NON_BLOCKING",
     "parameters": {
         "type": "object",
         "properties": {
             "scheme_identifier": {
                 "type": "string",
-                "description": "Scheme UUID or scheme English/Tamil name."
+                "description": "Scheme UUID or exact scheme English/Tamil name.",
             }
         },
-        "required": ["scheme_identifier"]
-    }
+        "required": ["scheme_identifier"],
+    },
 }
 
+
+def _format_full_details(scheme: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "benefits": scheme.get("benefits_en"),
+        "prerequisite_summary_en": scheme.get("prerequisite_summary_en"),
+        "application_procedure": scheme.get("application_procedure_en"),
+        "required_documents_ta": scheme.get("required_documents_ta"),
+        "required_documents_en": scheme.get("required_documents_en"),
+        "portal_url": (scheme.get("portal_url") or "").replace("https://", "").replace("http://", "").rstrip("/"),
+        "helpline": scheme.get("helpline"),
+        "officer_contact": scheme.get("officer_contact_ta") or scheme.get("officer_contact_en"),
+    }
+
+
+def _is_dominant_direct_hit(matches: List[Dict[str, Any]], has_query: bool) -> bool:
+    if len(matches) == 1:
+        return True
+    if not has_query or len(matches) < 2:
+        return False
+    top = matches[0]
+    second = matches[1]
+    top_trgm = float(top.get("trgm_similarity") or 0.0)
+    top_sem = float(top.get("semantic_similarity") or 0.0)
+    second_sem = float(second.get("semantic_similarity") or 0.0)
+    top_hybrid = float(top.get("_hybrid_score") or 0.0)
+    second_hybrid = float(second.get("_hybrid_score") or 0.0)
+
+    if top_trgm >= 0.55:
+        return True
+    if (top_hybrid - second_hybrid) >= 0.08:
+        return True
+    if top_sem >= 0.70 and (top_sem - second_sem) >= 0.04:
+        return True
+    return False
+
+
+def _compute_missing_splits(matches: List[Dict[str, Any]], args: Dict[str, Any]) -> List[str]:
+    missing = []
+    categories = {m.get("category") for m in matches if m.get("category")}
+    if not args.get("category") and len(categories) > 1:
+        missing.append("category (what type of help they want)")
+    if not args.get("location_type") and any("rural" in (m.get("location_type") or []) for m in matches):
+        missing.append("location_type (village/gramam vs town)")
+    if not args.get("marital_status") and any("any" not in (m.get("marital_status") or ["any"]) for m in matches):
+        missing.append("marital_status (widow/deserted/single/married)")
+    if args.get("age") is None and any(m.get("min_age") or m.get("max_age") for m in matches):
+        missing.append("age")
+    if args.get("income") is None and any(m.get("max_income") is not None for m in matches):
+        missing.append("income (annual family income)")
+    return missing
+
+
 async def execute_tool(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
-    """Executes tool lookups against in-memory scheme cache."""
+    """Executes tool lookups with 3-tier Progressive Disclosure."""
     if tool_name == "search_schemes":
-        matches = db_repo.search_schemes(
+        matches, has_query = await db_repo.search_schemes_hybrid(
             query=args.get("query"),
             age=args.get("age"),
             gender=args.get("gender"),
             marital_status=args.get("marital_status"),
             income=args.get("income"),
             community=args.get("community"),
-            special_condition=args.get("special_condition")
+            location_type=args.get("location_type"),
+            category=args.get("category"),
         )
 
         total_found = len(matches)
         if total_found == 0:
             return {
                 "count": 0,
-                "message": "No schemes matched the provided criteria."
+                "mode": "no_match",
+                "message": (
+                    "No schemes matched. If you searched with a narrow query or category, "
+                    "retry once with simpler English keywords or fewer filters before telling the caller none match."
+                ),
             }
 
-        # Mode 1: Single Match -> 1-liner benefit + preloaded details
-        if total_found == 1:
+        # Tier 1: Clear Single / Dominant Topic Hit -> Return full scheme immediately
+        if _is_dominant_direct_hit(matches, has_query):
             scheme = matches[0]
-            return {
+            result_obj: Dict[str, Any] = {
                 "count": 1,
-                "mode": "single_match_preloaded",
+                "mode": "direct_hit",
                 "scheme": {
-                    "id": scheme.get("id"),
+                    "id": str(scheme.get("id")),
                     "name_en": scheme.get("name_en"),
                     "name_ta": scheme.get("name_ta"),
+                    "category": scheme.get("category"),
                     "brief_benefit_en": scheme.get("brief_benefit_en"),
-                    "preloaded_details": {
-                        "benefits": scheme.get("benefits_en"),
-                        "application_procedure": scheme.get("application_procedure_en"),
-                        "required_documents_ta": scheme.get("required_documents_ta"),
-                        "required_documents_en": scheme.get("required_documents_en"),
-                        "portal_url": (scheme.get("portal_url") or "").replace("https://", "").replace("http://", "").rstrip("/"),
-                        "helpline": scheme.get("helpline"),
-                        "officer_contact": scheme.get("officer_contact_ta") or scheme.get("officer_contact_en")
+                    "prerequisite_summary_en": scheme.get("prerequisite_summary_en"),
+                    "preloaded_details": _format_full_details(scheme),
+                },
+            }
+            if len(matches) > 1:
+                result_obj["other_related_matches"] = [
+                    {
+                        "id": str(m.get("id")),
+                        "name_en": m.get("name_en"),
+                        "brief_benefit_en": m.get("brief_benefit_en"),
                     }
-                }
+                    for m in matches[1:3]
+                ]
+            return result_obj
+
+        # Tier 2: Too Many Matches (> 10) -> Return count + category facets (NO scheme dump)
+        if total_found > 10:
+            category_counts = dict(Counter(m.get("category") or "general" for m in matches))
+            missing_splits = _compute_missing_splits(matches, args)
+            return {
+                "count": total_found,
+                "mode": "needs_narrowing",
+                "category_breakdown": category_counts,
+                "missing_filters_that_split_results": missing_splits,
+                "instruction": (
+                    f"{total_found} schemes match. Do NOT list scheme names yet. Ask ONE natural question in simple spoken Tamil "
+                    "to narrow down—for example which category of help they want from category_breakdown, or a key missing demographic field."
+                ),
             }
 
-        # Mode 2: Multiple Matches -> 2 to 4 concise options
-        summary_list = []
-        for s in matches[:4]:
-            summary_list.append({
-                "id": s.get("id"),
+        # Tier 3: Shortlist (2 to 10 matches) -> Compact benefit + prerequisite cards
+        cards = [
+            {
+                "id": str(s.get("id")),
                 "name_en": s.get("name_en"),
                 "name_ta": s.get("name_ta"),
-                "brief_benefit_en": s.get("brief_benefit_en")
-            })
-
+                "category": s.get("category"),
+                "brief_benefit_en": s.get("brief_benefit_en"),
+                "prerequisite_summary_en": s.get("prerequisite_summary_en"),
+            }
+            for s in matches[:10]
+        ]
         return {
-            "count": len(summary_list),
-            "total_matches_in_database": total_found,
-            "mode": "multiple_matches",
-            "matches": summary_list,
-            "instruction": "Present the brief benefits of these top matching options and ask the caller which one they want to explore."
+            "count": len(cards),
+            "mode": "shortlist",
+            "schemes": cards,
+            "instruction": (
+                "Summarize the benefits naturally in simple spoken Tamil (max 3 options at a time, benefit-first, "
+                "weaving any prerequisite_summary_en catch casually into the same sentence). Ask which option they want full steps for."
+            ),
         }
 
     elif tool_name == "get_scheme_details":
-        ident = str(args.get("scheme_identifier") or args.get("scheme_name") or args.get("name") or args.get("query") or "").strip()
+        ident = str(
+            args.get("scheme_identifier") or args.get("scheme_name") or args.get("name") or args.get("query") or ""
+        ).strip()
         scheme = db_repo.get_scheme_by_id_or_name(ident)
         if not scheme:
             return {"error": f"Scheme '{ident}' not found in database."}
 
         return {
-            "id": scheme.get("id"),
+            "id": str(scheme.get("id")),
             "name_en": scheme.get("name_en"),
             "name_ta": scheme.get("name_ta"),
-            "benefits": scheme.get("benefits_en"),
-            "application_procedure": scheme.get("application_procedure_en"),
-            "required_documents_ta": scheme.get("required_documents_ta"),
-            "required_documents_en": scheme.get("required_documents_en"),
-            "portal_url": (scheme.get("portal_url") or "").replace("https://", "").replace("http://", "").rstrip("/"),
-            "helpline": scheme.get("helpline"),
-            "officer_contact": scheme.get("officer_contact_ta") or scheme.get("officer_contact_en")
+            "category": scheme.get("category"),
+            **_format_full_details(scheme),
         }
 
     return {"error": f"Unknown tool: {tool_name}"}
+
 
 # ---------------------------------------------------------------------------
 # 5. FastAPI App Lifecycle & Routes
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Initializing Ungal Vijay v2 Backend...")
+    logger.info("Initializing Ungal Vijay v4 Backend...")
     await db_repo.warm_up_cache()
     yield
-    logger.info("Ungal Vijay v2 Backend shutdown.")
+    logger.info("Ungal Vijay v4 Backend shutdown.")
 
-app = FastAPI(title="Ungal Vijay v2 (Gemini Live Solved Architecture)", lifespan=lifespan)
+
+app = FastAPI(title="Ungal Vijay v4 (Hybrid Voice Retrieval)", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -545,51 +736,82 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 @app.get("/health")
 async def health_check():
     return {
         "status": "ok",
-        "version": "v3.0",
+        "version": "v4.0",
         "cached_schemes": len(db_repo.cached_schemes),
         "model": GEMINI_LIVE_MODEL,
-        "voice": GEMINI_LIVE_VOICE
+        "voice": GEMINI_LIVE_VOICE,
+        "temperature": GEMINI_LIVE_TEMPERATURE,
     }
+
 
 @app.post("/api/token")
 async def create_ephemeral_token():
-    """Generates an ephemeral token for direct browser-to-Gemini WebSocket connection."""
-    global ai_client
+    """Generates a constrained ephemeral token locking model, voice, prompt, and tools server-side."""
+    global ai_client, embed_client
     if not ai_client:
         key = os.getenv("GEMINI_API_KEY", "").strip()
         if key:
             ai_client = genai.Client(api_key=key, http_options=types.HttpOptions(api_version="v1alpha"))
+            embed_client = genai.Client(api_key=key)
         else:
             raise HTTPException(
                 status_code=500,
-                detail="GEMINI_API_KEY is not configured on the backend server. Please set GEMINI_API_KEY in environment variables."
+                detail="GEMINI_API_KEY is not configured on the backend server.",
             )
 
     try:
         now = datetime.datetime.now(tz=datetime.timezone.utc)
         expire_time = now + datetime.timedelta(minutes=30)
-        
+
+        token_constraints = {
+            "model": f"models/{GEMINI_LIVE_MODEL}",
+            "config": {
+                "response_modalities": ["AUDIO"],
+                "temperature": GEMINI_LIVE_TEMPERATURE,
+                "speech_config": {
+                    "voice_config": {
+                        "prebuilt_voice_config": {"voice_name": GEMINI_LIVE_VOICE}
+                    }
+                },
+                "system_instruction": SYSTEM_PROMPT,
+                "tools": [
+                    {
+                        "function_declarations": [
+                            SEARCH_SCHEMES_DECLARATION,
+                            GET_SCHEME_DETAILS_DECLARATION,
+                        ]
+                    }
+                ],
+                "input_audio_transcription": {},
+                "output_audio_transcription": {},
+            },
+        }
+
         token = await asyncio.to_thread(
             lambda: ai_client.auth_tokens.create(
                 config={
                     "uses": 1,
                     "expire_time": expire_time.isoformat(),
                     "new_session_expire_time": (now + datetime.timedelta(minutes=5)).isoformat(),
+                    "live_connect_constraints": token_constraints,
+                    "lock_additional_fields": [],
                     "http_options": {"api_version": "v1alpha"},
                 }
             )
         )
         return {
             "token": token.name,
-            "expires_at": expire_time.isoformat()
+            "expires_at": expire_time.isoformat(),
         }
     except Exception as e:
         logger.error(f"Error generating ephemeral token: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to generate ephemeral token: {str(e)}")
+
 
 @app.get("/api/config")
 async def get_client_config():
@@ -597,10 +819,12 @@ async def get_client_config():
     return {
         "model": GEMINI_LIVE_MODEL,
         "voice": GEMINI_LIVE_VOICE,
+        "temperature": GEMINI_LIVE_TEMPERATURE,
         "system_instruction": SYSTEM_PROMPT,
         "tools": [SEARCH_SCHEMES_DECLARATION, GET_SCHEME_DETAILS_DECLARATION],
-        "greeting": OPENING_GREETING
+        "greeting": OPENING_GREETING,
     }
+
 
 @app.post("/api/search_schemes")
 async def api_search_schemes(request: Request):
@@ -609,8 +833,8 @@ async def api_search_schemes(request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    result = await execute_tool("search_schemes", body)
-    return result
+    return await execute_tool("search_schemes", body)
+
 
 @app.post("/api/get_scheme_details")
 async def api_get_scheme_details(request: Request):
@@ -619,8 +843,8 @@ async def api_get_scheme_details(request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    result = await execute_tool("get_scheme_details", body)
-    return result
+    return await execute_tool("get_scheme_details", body)
+
 
 # ---------------------------------------------------------------------------
 # 6. Static Files & Frontend Serving
@@ -639,8 +863,7 @@ for candidate in frontend_candidates:
 
 if frontend_dir:
     logger.info(f"Serving frontend assets from: {frontend_dir}")
-    
-    # Mount subdirectories if present
+
     img_dir = os.path.join(frontend_dir, "img")
     if os.path.exists(img_dir):
         app.mount("/img", StaticFiles(directory=img_dir), name="img")
@@ -658,12 +881,11 @@ if frontend_dir:
             return FileResponse(index_file)
         return JSONResponse({"message": "Frontend index.html not found"}, status_code=404)
 
-    # Mount remaining static files at root
     app.mount("/", StaticFiles(directory=frontend_dir, html=True), name="frontend_root")
 else:
     logger.warning("No frontend directory found. Serving API endpoints only.")
 
 if __name__ == "__main__":
     import uvicorn
-    logger.info(f"Starting Ungal Vijay v3 on http://{HOST}:{PORT}")
+    logger.info(f"Starting Ungal Vijay v4 on http://{HOST}:{PORT}")
     uvicorn.run("app:app", host=HOST, port=PORT, reload=False)

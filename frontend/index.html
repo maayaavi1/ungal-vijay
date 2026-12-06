@@ -691,9 +691,12 @@ body.call .label-end {
       if (!active) return; // User hung up during fetch
 
       // Step 2: Initialize Google GeminiLiveAPI client
-      client = new GeminiLiveAPI(token, config.model || "gemini-2.0-flash-exp");
+      client = new GeminiLiveAPI(token, config.model || "gemini-3.8-live");
       client.systemInstructions = config.system_instruction || "";
-      client.voiceName = config.voice || "Puck";
+      client.voiceName = config.voice || "Aoede";
+      if (typeof config.temperature === 'number') {
+        client.temperature = config.temperature;
+      }
       client.responseModalities = ["AUDIO"];
       client.outputAudioTranscription = true;
       client.inputAudioTranscription = true;
@@ -705,7 +708,8 @@ body.call .label-end {
             toolDecl.name,
             toolDecl.description,
             toolDecl.parameters,
-            toolDecl.parameters?.required || []
+            toolDecl.parameters?.required || [],
+            toolDecl.behavior || null
           );
           tool.functionToCall = async (params) => {
             console.log(`Executing tool: ${toolDecl.name}`, params);
@@ -826,10 +830,10 @@ body.call .label-end {
           const { name, id, args } = call;
           try {
             const result = await client.callFunction(name, args);
-            return { id, name, response: { result: result ?? 'ok' } };
+            return { id, name, scheduling: "WHEN_IDLE", response: { result: result ?? 'ok' } };
           } catch (err) {
             console.error(`Error executing tool ${name}:`, err);
-            return { id, name, response: { error: err.message } };
+            return { id, name, scheduling: "WHEN_IDLE", response: { error: err.message } };
           }
         })
       ).then((responses) => {
