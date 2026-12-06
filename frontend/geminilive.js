@@ -176,6 +176,7 @@ class GeminiLiveAPI {
     this.systemInstructions = "";
     this.googleGrounding = false;
     this.voiceName = "Aoede"; // Warm conversational voice
+    this.languageCode = "ta-IN"; // BCP-47 Tamil India speech conditioning
     this.enableThinking = false; // By default thinking is off
     this.thinkingLevel = null;
     this.temperature = 0.15; // Low variance for deterministic tool calls
@@ -365,6 +366,7 @@ class GeminiLiveAPI {
           responseModalities: this.responseModalities,
           temperature: this.temperature,
           speechConfig: {
+            languageCode: this.languageCode || "ta-IN",
             voiceConfig: {
               prebuiltVoiceConfig: {
                 voiceName: this.voiceName,

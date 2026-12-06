@@ -694,6 +694,9 @@ body.call .label-end {
       client = new GeminiLiveAPI(token, config.model || "gemini-3.8-live");
       client.systemInstructions = config.system_instruction || "";
       client.voiceName = config.voice || "Aoede";
+      if (config.language_code) {
+        client.languageCode = config.language_code;
+      }
       if (typeof config.temperature === 'number') {
         client.temperature = config.temperature;
       }
@@ -785,7 +788,7 @@ body.call .label-end {
       clearSubtitles();
       if (client && client.connected) {
         client.sendClientContentMessage(
-          "Call connected. Greet the citizen now with the official opening greeting.",
+          "Call connected. Greet the caller warmly in simple spoken Tamil and ask what welfare scheme information they need.",
           true
         );
       }

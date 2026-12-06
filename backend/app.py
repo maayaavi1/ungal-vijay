@@ -37,6 +37,7 @@ SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 
 GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live").strip()
 GEMINI_LIVE_VOICE = os.getenv("GEMINI_LIVE_VOICE", "Aoede").strip()
+GEMINI_LIVE_LANGUAGE = os.getenv("GEMINI_LIVE_LANGUAGE", "ta-IN").strip()
 GEMINI_LIVE_TEMPERATURE = float(os.getenv("GEMINI_LIVE_TEMPERATURE", "0.15"))
 EMBEDDING_MODEL = "gemini-embedding-001"
 PORT = int(os.getenv("PORT", "8000"))
@@ -66,7 +67,7 @@ if not SYSTEM_PROMPT:
     )
 
 OPENING_GREETING = (
-    "Vanakkam! ithu Tamil Nadu Arasu Thittangal helpline. Ungalukku enna thagaval venum sollunga?"
+    "வணக்கம்! இது தமிழ்நாடு அரசு நலத் திட்டங்கள் ஹெல்ப்லைன். உங்களுக்கு என்ன தகவல் வேணும் சொல்லுங்க?"
 )
 
 # Initialize Google GenAI clients safely
@@ -128,7 +129,7 @@ FALLBACK_SCHEMES: List[Dict[str, Any]] = [
         "required_documents_ta": ["6-12 அரசு பள்ளி கல்வி சான்றிதழ்", "கல்லூரி சேர்க்கை அட்டை", "ஆதார் அட்டை", "வங்கி கணக்கு புத்தகம்"],
         "required_documents_en": ["Class 6-12 Govt school proof", "College admission proof", "Aadhaar Card", "Bank Passbook"],
         "portal_url": "penkalvi.tn.gov.in",
-        "helpline": "181",
+        "helpline": "1100",
         "officer_contact_ta": "கல்லூரி திட்ட ஒருங்கிணைப்பாளர் / மாவட்ட சமூக நல அலுவலர்",
         "special_conditions": ["studied_in_govt_or_aided_school_class_6_to_12"],
     },
@@ -208,6 +209,12 @@ STOP_WORDS = {
     "in", "of", "and", "to", "arasu", "government", "tamil", "nadu", "service",
     "pathi", "solla", "sollunga", "irukka", "kedaikkuma", "details", "enna",
     "sevai", "help", "helpline", "about", "edhaavadhu", "please", "any", "with",
+    # Vague discovery & redundant demographic words (kept in conversation, not strict-filtered)
+    "work", "working", "job", "employment", "unemployed", "livelihood",
+    "support", "assistance", "welfare", "benefit", "benefits", "aid", "money",
+    "financial", "woman", "women", "female", "male", "man", "rural", "village",
+    "gramam", "urban", "town", "city", "widow", "person", "people", "need",
+    "looking", "want", "give", "get", "available", "vele", "seiyama", "panra",
 }
 
 SELECT_COLUMNS_NO_EMBEDDING = (
@@ -312,8 +319,6 @@ class SchemeRepository:
                         embed_parts.append(marital_status.strip())
                     if location_type:
                         embed_parts.append(location_type.strip())
-                    if category:
-                        embed_parts.append(category.replace("_", " "))
                 embed_text = " ".join(embed_parts).strip()
                 q_emb = await self._embed_query(embed_text) if embed_text else None
                 rpc_params = {
@@ -325,7 +330,7 @@ class SchemeRepository:
                     "p_income": int(income) if income is not None else None,
                     "p_community": community.lower().strip() if community else None,
                     "p_location_type": location_type.lower().strip() if location_type else None,
-                    "p_category": category.lower().strip() if category else None,
+                    "p_category": None,
                     "p_limit": 50,
                 }
                 res = await asyncio.to_thread(
@@ -470,9 +475,9 @@ db_repo = SchemeRepository(SUPABASE_URL, SUPABASE_KEY)
 SEARCH_SCHEMES_DECLARATION = {
     "name": "search_schemes",
     "description": (
-        "Searches Tamil Nadu welfare schemes using either explicit topic keywords (when caller asks about "
-        "a specific scheme/benefit) or caller demographic metadata (gender, age, marital_status, location_type, "
-        "income, community, category) for progressive narrowing."
+        "Searches Tamil Nadu welfare schemes using either explicit topic keywords (ONLY when caller names "
+        "a concrete scheme or specific activity/benefit) or caller demographic metadata (gender, age, "
+        "marital_status, location_type, income, community) for progressive narrowing."
     ),
     "behavior": "NON_BLOCKING",
     "parameters": {
@@ -481,9 +486,10 @@ SEARCH_SCHEMES_DECLARATION = {
             "query": {
                 "type": "string",
                 "description": (
-                    "ONLY use when caller mentions a specific scheme or benefit topic (translate Tamil speech into "
-                    "clear English benefit keywords, e.g. 'newborn baby gold ring government hospital thanga modhiram', "
-                    "'goat rearing', 'sewing machine', 'college scholarship'). Omit for broad profile discovery."
+                    "ONLY use when caller names a specific scheme or concrete topic (e.g. 'newborn baby gold ring "
+                    "hospital thanga modhiram', 'goat rearing', 'livestock cows goats', 'sewing machine', 'college "
+                    "scholarship', 'business loan'). Leave EMPTY when caller speaks vaguely (e.g. 'not working', "
+                    "'any help', 'some scheme')."
                 ),
             },
             "age": {
@@ -513,20 +519,6 @@ SEARCH_SCHEMES_DECLARATION = {
                 "type": "string",
                 "enum": ["rural", "urban"],
                 "description": "Set to 'rural' for village/gramam/panchayat residents, or 'urban' for town/city.",
-            },
-            "category": {
-                "type": "string",
-                "enum": [
-                    "livelihood_livestock",
-                    "self_employment_business",
-                    "monthly_financial_aid",
-                    "education_scholarship",
-                    "marriage_assistance",
-                    "maternal_child",
-                    "housing_safety",
-                    "transport",
-                ],
-                "description": "High-level welfare category if the caller's goal is known.",
             },
             "wants_application_steps": {
                 "type": "boolean",
@@ -594,8 +586,8 @@ def _is_dominant_direct_hit(matches: List[Dict[str, Any]], has_query: bool) -> b
 def _compute_missing_splits(matches: List[Dict[str, Any]], args: Dict[str, Any]) -> List[str]:
     missing = []
     categories = {m.get("category") for m in matches if m.get("category")}
-    if not args.get("category") and len(categories) > 1:
-        missing.append("category (what type of help they want)")
+    if len(categories) > 1:
+        missing.append("category_preference (which area of support they want, to pass into query next turn)")
     if not args.get("location_type") and any("rural" in (m.get("location_type") or []) for m in matches):
         missing.append("location_type (village/gramam vs town)")
     if not args.get("marital_status") and any("any" not in (m.get("marital_status") or ["any"]) for m in matches):
@@ -618,7 +610,7 @@ async def execute_tool(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
             income=args.get("income"),
             community=args.get("community"),
             location_type=args.get("location_type"),
-            category=args.get("category"),
+            category=None,
         )
 
         total_found = len(matches)
@@ -627,7 +619,7 @@ async def execute_tool(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 "count": 0,
                 "mode": "no_match",
                 "message": (
-                    "No schemes matched. If you searched with a narrow query or category, "
+                    "No schemes matched. If you searched with narrow keywords, "
                     "retry once with simpler English keywords or fewer filters before telling the caller none match."
                 ),
             }
@@ -659,8 +651,15 @@ async def execute_tool(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 ]
             return result_obj
 
-        # Tier 2: Too Many Matches (> 10) -> Return count + category facets (NO scheme dump)
-        if total_found > 10:
+        # Tier 2: Too Many Matches (or pure metadata search missing key demographics) -> Ask first, DO NOT dump schemes
+        needs_demographics = (
+            not has_query
+            and total_found > 3
+            and args.get("age") is None
+            and args.get("marital_status") is None
+            and args.get("income") is None
+        )
+        if total_found > 8 or needs_demographics:
             category_counts = dict(Counter(m.get("category") or "general" for m in matches))
             missing_splits = _compute_missing_splits(matches, args)
             return {
@@ -669,12 +668,14 @@ async def execute_tool(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 "category_breakdown": category_counts,
                 "missing_filters_that_split_results": missing_splits,
                 "instruction": (
-                    f"{total_found} schemes match. Do NOT list scheme names yet. Ask ONE natural question in simple spoken Tamil "
-                    "to narrow down—for example which category of help they want from category_breakdown, or a key missing demographic field."
+                    f"{total_found} schemes match right now. Do NOT pitch specific scheme benefits as if those are the only options. "
+                    "Tell the caller many options exist depending on their situation, and ask ONE simple spoken Tamil question "
+                    "covering either a key missing demographic (age / family status) or areas from category_breakdown—always ending "
+                    "with an open-ended invitation like 'இல்ல நீங்க வேற என்ன மாதிரி உதவி பாக்குறீங்கன்னு சொல்லுங்க' so they don't feel limited."
                 ),
             }
 
-        # Tier 3: Shortlist (2 to 10 matches) -> Compact benefit + prerequisite cards
+        # Tier 3: Shortlist (2 to 8 matches) -> Compact benefit + prerequisite cards
         cards = [
             {
                 "id": str(s.get("id")),
@@ -684,15 +685,16 @@ async def execute_tool(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 "brief_benefit_en": s.get("brief_benefit_en"),
                 "prerequisite_summary_en": s.get("prerequisite_summary_en"),
             }
-            for s in matches[:10]
+            for s in matches[:8]
         ]
         return {
             "count": len(cards),
             "mode": "shortlist",
             "schemes": cards,
             "instruction": (
-                "Summarize the benefits naturally in simple spoken Tamil (max 3 options at a time, benefit-first, "
-                "weaving any prerequisite_summary_en catch casually into the same sentence). Ask which option they want full steps for."
+                "Summarize up to 3 relevant benefits naturally in simple spoken Tamil (benefit-first, weaving any "
+                "prerequisite_summary_en catch casually into the same sentence). Make clear other options may also exist if "
+                "these don't fit, and ask which one they want full steps for."
             ),
         }
 
@@ -745,6 +747,7 @@ async def health_check():
         "cached_schemes": len(db_repo.cached_schemes),
         "model": GEMINI_LIVE_MODEL,
         "voice": GEMINI_LIVE_VOICE,
+        "language_code": GEMINI_LIVE_LANGUAGE,
         "temperature": GEMINI_LIVE_TEMPERATURE,
     }
 
@@ -774,9 +777,10 @@ async def create_ephemeral_token():
                 "response_modalities": ["AUDIO"],
                 "temperature": GEMINI_LIVE_TEMPERATURE,
                 "speech_config": {
+                    "language_code": GEMINI_LIVE_LANGUAGE,
                     "voice_config": {
                         "prebuilt_voice_config": {"voice_name": GEMINI_LIVE_VOICE}
-                    }
+                    },
                 },
                 "system_instruction": SYSTEM_PROMPT,
                 "tools": [
@@ -819,6 +823,7 @@ async def get_client_config():
     return {
         "model": GEMINI_LIVE_MODEL,
         "voice": GEMINI_LIVE_VOICE,
+        "language_code": GEMINI_LIVE_LANGUAGE,
         "temperature": GEMINI_LIVE_TEMPERATURE,
         "system_instruction": SYSTEM_PROMPT,
         "tools": [SEARCH_SCHEMES_DECLARATION, GET_SCHEME_DETAILS_DECLARATION],
