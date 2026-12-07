@@ -188,12 +188,12 @@ class GeminiLiveAPI {
     this.previousImage = null;
     this.totalBytesSent = 0;
 
-    // Automatic activity detection settings tuned for low-latency phone turn-taking
+    // Automatic activity detection settings tuned for natural Tamil pauses + echo stability
     this.automaticActivityDetection = {
       disabled: false,
-      silence_duration_ms: 700,
+      silence_duration_ms: 1100,
       prefix_padding_ms: 350,
-      end_of_speech_sensitivity: "END_SENSITIVITY_HIGH",
+      end_of_speech_sensitivity: "END_SENSITIVITY_UNSPECIFIED",
       start_of_speech_sensitivity: "START_SENSITIVITY_LOW",
     };
 

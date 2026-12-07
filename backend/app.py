@@ -186,7 +186,7 @@ FALLBACK_SCHEMES: List[Dict[str, Any]] = [
         "category": "maternal_child",
         "location_type": ["any"],
         "brief_benefit_en": "Free 1-gram 22-carat gold ring for every newborn baby delivered in a Government hospital.",
-        "prerequisite_summary_en": "Newborn baby must be delivered in a Tamil Nadu Government hospital (no income or caste restrictions; zero paperwork via PICME/RCH ID).",
+        "prerequisite_summary_en": "Newborn baby must be delivered in a Tamil Nadu Government hospital (no income or caste restrictions; no separate application form needed—hospital verifies Mother's Aadhaar, PICME & RCH ID at discharge).",
         "benefits_en": "One 1-gram 22-carat gold ring presented to newborn delivered in a TN Government hospital.",
         "gender": ["female", "any"],
         "min_age": None,
@@ -194,7 +194,7 @@ FALLBACK_SCHEMES: List[Dict[str, Any]] = [
         "marital_status": ["any"],
         "max_income": None,
         "community": ["any"],
-        "application_procedure_en": "Zero paperwork / No formal application required. Automated verification via PICME / RCH ID at hospital discharge.",
+        "application_procedure_en": "No separate application form required. Hospital automatically verifies Mother's Aadhaar card, PICME number, RCH ID card, and delivery discharge summary at discharge.",
         "required_documents_ta": ["பிக்மி (PICME) பதிவு எண்", "RCH அடையாள அட்டை", "அரசு மருத்துவமனை பிரசவ டிஸ்சார்ஜ் சீட்டு", "தாயின் ஆதார் அட்டை"],
         "required_documents_en": ["PICME Registration Number", "RCH ID card", "Govt Hospital Discharge Summary", "Mother Aadhaar Card"],
         "portal_url": "",
@@ -569,16 +569,19 @@ def _is_dominant_direct_hit(matches: List[Dict[str, Any]], has_query: bool) -> b
     top = matches[0]
     second = matches[1]
     top_trgm = float(top.get("trgm_similarity") or 0.0)
+    second_trgm = float(second.get("trgm_similarity") or 0.0)
+    second_fts = float(second.get("fts_rank") or 0.0)
     top_sem = float(top.get("semantic_similarity") or 0.0)
     second_sem = float(second.get("semantic_similarity") or 0.0)
     top_hybrid = float(top.get("_hybrid_score") or 0.0)
     second_hybrid = float(second.get("_hybrid_score") or 0.0)
 
-    if top_trgm >= 0.55:
+    # Don't collapse into 1 scheme if #2 is also a strong lexical/semantic match (e.g. multiple business loan schemes)
+    if (top_hybrid - second_hybrid) >= 0.08 and second_trgm < 0.45 and second_fts < 0.5:
         return True
-    if (top_hybrid - second_hybrid) >= 0.08:
+    if top_trgm >= 0.70 and second_trgm < 0.45 and second_sem < 0.65:
         return True
-    if top_sem >= 0.70 and (top_sem - second_sem) >= 0.04:
+    if top_sem >= 0.70 and (top_sem - second_sem) >= 0.04 and second_fts < 0.5:
         return True
     return False
 
@@ -668,10 +671,9 @@ async def execute_tool(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
                 "category_breakdown": category_counts,
                 "missing_filters_that_split_results": missing_splits,
                 "instruction": (
-                    f"{total_found} schemes match right now. Do NOT pitch specific scheme benefits as if those are the only options. "
-                    "Tell the caller many options exist depending on their situation, and ask ONE simple spoken Tamil question "
-                    "covering either a key missing demographic (age / family status) or areas from category_breakdown—always ending "
-                    "with an open-ended invitation like 'இல்ல நீங்க வேற என்ன மாதிரி உதவி பாக்குறீங்கன்னு சொல்லுங்க' so they don't feel limited."
+                    f"{total_found} schemes match right now. Do NOT pitch specific scheme benefits yet, and do NOT just say 'many schemes exist' vaguely. "
+                    "Name 2 to 3 concrete relevant areas from category_breakdown in simple spoken Tamil (or ask one missing demographic like age / family status) "
+                    "and leave the door open so the caller can tell you what kind of help they want."
                 ),
             }
 
